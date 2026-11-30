@@ -475,6 +475,80 @@ class DistConvolutionCompileTest(DTensorTestBase):
         self.assertEqual(result_compiled.to_local(), result_eager.to_local())
 
 
+class DistConvolutionOutputMaskTest(DTensorContinuousTestBase):
+    world_size = 4
+
+    @with_tf32_off
+    @with_comms
+    def test_conv_backward_output_mask(self):
+        run_subtests(
+            self,
+            {
+                "mesh_shape_and_placements": [
+                    ((4,), [Shard(0)]),
+                    ((2, 2), [Shard(0), Replicate()]),
+                    ((2, 2), [Shard(0), Shard(2)]),
+                ],
+                # requires_grad for (input, weight, bias), None means no bias.
+                # Bias without weight is left out because oneDNN ignores
+                # output_mask[1] when output_mask[2] is set.
+                "requires_grad": [
+                    (False, True, True),
+                    (False, True, False),
+                    (True, False, False),
+                    (True, True, False),
+                    (False, True, None),
+                    (True, False, None),
+                ],
+            },
+            self._test_conv_backward_output_mask,
+        )
+
+    def _test_conv_backward_output_mask(self, mesh_shape_and_placements, requires_grad):
+        mesh_shape, placements = mesh_shape_and_placements
+        ranks = torch.arange(self.world_size).view(mesh_shape)
+        mesh = DeviceMesh(self.device_type, ranks)
+        replicate = [Replicate()] * mesh.ndim
+
+        refs, dts = [], []
+        for shape, arg_placements, needs_grad in zip(
+            ((4, 4, 16), (6, 4, 2), (6,)),
+            (placements, replicate, replicate),
+            requires_grad,
+            strict=True,
+        ):
+            if needs_grad is None:
+                refs.append(None)
+                dts.append(None)
+                continue
+            t = torch.randn(shape, device=self.device_type)
+            dt = distribute_tensor(t, mesh, arg_placements)
+            refs.append(t.requires_grad_(needs_grad))
+            dts.append(dt.requires_grad_(needs_grad))
+
+        out_ref = F.conv1d(*refs, stride=2)
+        out_dt = F.conv1d(*dts, stride=2)
+        grad = torch.randn_like(out_ref)
+        out_ref.backward(grad)
+        out_dt.backward(distribute_tensor(grad, mesh, out_dt.placements))
+
+        for i, (dt, ref) in enumerate(zip(dts, refs, strict=True)):
+            if ref is None:
+                continue
+            if ref.grad is None:
+                self.assertIsNone(dt.grad)
+                continue
+            self.assertEqual(dt.grad.full_tensor(), ref.grad)
+            if i == 0:
+                self.assertEqual(dt.grad.placements, tuple(placements))
+                expected = distribute_tensor(ref.grad, mesh, placements)
+                self.assertEqual(dt.grad.to_local(), expected.to_local())
+            else:
+                for grad_p, input_p in zip(dt.grad.placements, placements, strict=True):
+                    self.assertEqual(grad_p.is_partial("sum"), input_p.is_shard())
+                    self.assertEqual(grad_p.is_replicate(), input_p.is_replicate())
+
+
 DistConvolutionOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistConvolutionOpsTest,
     base_class=LocalDTensorContinuousTestBase,

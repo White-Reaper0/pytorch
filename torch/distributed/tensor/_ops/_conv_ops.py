@@ -290,13 +290,16 @@ def convolution_backward_single_dim_strategy(
     bias_sizes = args_schema[3]
     stride, padding, dilation = args_schema[4:7]
     transposed = args_schema[7]
-    has_bias = bias_sizes is not None
+    output_mask = args_schema[10]
+    compute_grad_input = output_mask[0]
+    compute_grad_weight = output_mask[1]
+    compute_grad_bias = bias_sizes is not None and output_mask[2]
     # outputs: [grad_input, grad_weight, grad_bias]
     # inputs: [grad_output, input, weight]
     rule: list[Placement | _ShardingPlaceholder | None] = [
-        _ShardingPlaceholder(0),  # grad_input
-        Partial("sum"),  # grad_weight
-        Partial("sum") if has_bias else None,  # grad_bias
+        _ShardingPlaceholder(0) if compute_grad_input else None,
+        Partial("sum") if compute_grad_weight else None,
+        Partial("sum") if compute_grad_bias else None,
         _ShardingPlaceholder(0),  # grad_output
         _ShardingPlaceholder(0),  # input
         Replicate(),  # weight
@@ -309,9 +312,9 @@ def convolution_backward_single_dim_strategy(
         last_dim = len(input_meta.shape) - 1
         strategies.append(
             [
-                Shard(last_dim),  # grad_input
-                Partial("sum"),  # grad_weight
-                Partial("sum") if has_bias else None,  # grad_bias
+                Shard(last_dim) if compute_grad_input else None,
+                Partial("sum") if compute_grad_weight else None,
+                Partial("sum") if compute_grad_bias else None,
                 Shard(last_dim),  # grad_output
                 Shard(last_dim),  # input
                 Replicate(),  # weight
